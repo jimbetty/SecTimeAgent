@@ -8,7 +8,8 @@ router = APIRouter(tags=["settings"])
 
 @router.get("/settings", response_model=Settings)
 def get_settings():
-    with get_conn() as conn:
+    # Pure read: no need to take the write lock (BEGIN IMMEDIATE) like the lease-expiring GETs do.
+    with get_conn(immediate=False) as conn:
         row = conn.execute("SELECT intent_timeout, reason_timeout FROM settings WHERE rowid = 1").fetchone()
         return Settings(intent_timeout=row["intent_timeout"], reason_timeout=row["reason_timeout"])
 

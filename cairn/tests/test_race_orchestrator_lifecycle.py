@@ -428,3 +428,21 @@ def test_attachment_download_skipped_when_disk_is_low(tmp_path: Path, clock: Fak
     described = orch._download_attachments("q1", [{"name": "big.pcap", "url": "http://f/big"}])
     assert orch.race.downloads == []
     assert "not downloaded" in described[0]
+
+
+# --- stop_project results are checked ----------------------------------------------------
+
+
+def test_stop_project_failures_are_logged_but_409_is_expected(tmp_path: Path, clock: FakeClock, caplog) -> None:
+    cairn = FakeCairn()
+    cairn.add_existing("done", "race-q1-x", "completed")
+    cairn.add_existing("broken", "race-q2-y", "active")
+    cairn.stop_project = lambda pid: ApiResult(status_code=409 if pid == "done" else 500)
+    orch = make_orch(tmp_path, FakeRace([]), cairn)
+
+    with caplog.at_level("DEBUG", logger="cairn.race.orchestrator"):
+        orch._stop_project("done")
+        orch._stop_project("broken")
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "stop_project failed" in r.getMessage()]
+    assert warnings == ["stop_project failed project=broken status=500"]

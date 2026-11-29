@@ -666,7 +666,7 @@ class RaceOrchestrator:
         if q.started_at is not None:
             q.cumulative_active_sec = round(q.cumulative_active_sec + max(0.0, time.monotonic() - q.started_at), 1)
         if q.project_id:
-            self.cairn.stop_project(q.project_id)
+            self._stop_project(q.project_id)
             self.bridge.unregister_project(q.project_id)
         if q.has_scene:
             self._safe_stop_scene(q.question_id)
@@ -692,6 +692,16 @@ class RaceOrchestrator:
         )
         self._save_state()
 
+    def _stop_project(self, project_id: str) -> None:
+        res = self.cairn.stop_project(project_id)
+        status = getattr(res, "status_code", None)
+        if status is None or 200 <= status < 300:
+            return
+        if status == 409:
+            LOG.debug("project=%s already completed; stop not needed", project_id)
+        else:
+            LOG.warning("stop_project failed project=%s status=%s", project_id, status)
+
     @staticmethod
     def _step(best_effort: bool, what: str, fn) -> None:
         if not best_effort:
@@ -715,7 +725,7 @@ class RaceOrchestrator:
         )
         pid = q.project_id
         if pid:
-            self._step(best_effort, f"stop project {pid}", lambda: self.cairn.stop_project(pid))
+            self._step(best_effort, f"stop project {pid}", lambda: self._stop_project(pid))
             self.bridge.unregister_project(pid)
         if q.has_scene:
             self._step(best_effort, f"stop scene {q.question_id}", lambda: self._safe_stop_scene(q.question_id))
@@ -788,7 +798,7 @@ class RaceOrchestrator:
                 continue
             LOG.warning("stopping orphan race project from a previous run project=%s title=%s", summary.id, summary.title)
             try:
-                self.cairn.stop_project(summary.id)
+                self._stop_project(summary.id)
             except Exception as exc:
                 LOG.warning("failed to stop orphan race project=%s err=%s", summary.id, exc)
         self._reconciled = True
