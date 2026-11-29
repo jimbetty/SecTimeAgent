@@ -106,11 +106,26 @@ RUN sed -i 's/\r$//' \
               /opt/cairn-poc/ics_client.py \
  && chown -R kali:kali /home/kali/workspace
 
-# 8. Flatten all layers into a single clean image to reclaim whiteout space
+# 8. Record what flattening must preserve. FROM scratch does not inherit the base image's ENV
+#    (PATH, GOPATH, ...), and COPY --from does not reliably carry file capabilities (xattrs).
+#    Tool locations are resolved with the base image's own PATH here and re-checked below.
+RUN mkdir -p /opt/cairn-slim \
+ && for t in claude python3 nmap nuclei tmux nc ncat curl tcpdump tshark zsteg jadx vol submit-flag poc-catalog; do \
+      p="$(command -v "$t" 2>/dev/null || true)"; if [ -n "$p" ]; then echo "$t $p"; fi; \
+    done > /opt/cairn-slim/tools.txt \
+ && (getcap -r /usr /opt /bin /sbin 2>/dev/null || true) | awk '$1 !~ /\/nmap$/' > /opt/cairn-slim/caps.txt \
+ && env | grep -Ev '^(HOSTNAME|HOME|PWD|SHLVL|_|OLDPWD|TERM)=' | LC_ALL=C sort > /opt/cairn-slim/base.env
+
+# 9. Flatten all layers into a single clean image to reclaim whiteout space
 FROM scratch
 COPY --from=cleaner / /
 USER root
+# Re-apply the recorded file capabilities (nmap stays capability-free on purpose: the
+# /usr/local/bin/nmap wrapper runs it unprivileged).
 RUN setcap -r /usr/lib/nmap/nmap 2>/dev/null || true \
+ && while read -r cap_path cap_rest; do \
+      if [ -e "$cap_path" ]; then setcap "${cap_rest##* }" "$cap_path" || echo "WARNING: could not restore capabilities on $cap_path"; fi; \
+    done < /opt/cairn-slim/caps.txt \
  && setcap cap_net_raw+eip /usr/bin/tcpdump \
  && setcap cap_net_raw+eip /usr/bin/dumpcap
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -118,6 +133,21 @@ ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     TZ=Asia/Shanghai \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     PYTHONUNBUFFERED=1
+# Fail the build if a tool that was on the base image's PATH is no longer found, and list any
+# base-image environment variables that were dropped (kept in /opt/cairn-slim/env-dropped.txt).
+RUN missing=""; \
+    while read -r tool tool_path; do \
+      command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool($tool_path)"; \
+    done < /opt/cairn-slim/tools.txt; \
+    if [ -n "$missing" ]; then \
+      echo "ERROR: not on PATH in the slim image:$missing -- add their directories to ENV PATH in worker/Dockerfile.slim" >&2; \
+      exit 1; \
+    fi; \
+    env | grep -Ev '^(HOSTNAME|HOME|PWD|SHLVL|_|OLDPWD|TERM)=' | LC_ALL=C sort > /opt/cairn-slim/slim.env; \
+    LC_ALL=C comm -23 /opt/cairn-slim/base.env /opt/cairn-slim/slim.env | grep -v '^PATH=' > /opt/cairn-slim/env-dropped.txt || true; \
+    if [ -s /opt/cairn-slim/env-dropped.txt ]; then \
+      echo "WARNING: base image environment not carried into the slim image:"; cat /opt/cairn-slim/env-dropped.txt; \
+    fi
 USER kali
 WORKDIR /home/kali/workspace
 CMD ["sleep", "infinity"]

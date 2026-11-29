@@ -183,6 +183,10 @@ class RuntimeConfig(BaseModel):
     failure_backoff_base: int = Field(default=5, gt=0)
     unhealthy_retry_after: int = Field(default=60, gt=0)
     cleanup_orphans: bool = True
+    # Seconds a project must stay "completed" before its container is archived/removed. Gives an
+    # external controller (the race orchestrator's multi-flag gate) time to /reopen a premature
+    # completion while the Worker's in-container state (files, shells, sessions) still exists.
+    completed_cleanup_grace: int = Field(default=0, ge=0)
 
 
 class WorkerConfig(BaseModel):

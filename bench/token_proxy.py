@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import hmac
 import json
 import os
 import queue
@@ -1057,8 +1058,30 @@ async def proxy(route: str, rest: str, request: Request):
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+def _telemetry_denied(request: Request) -> JSONResponse | None:
+    """Optional read-only token for the telemetry endpoints.
+
+    Worker containers share the host network, so without PROXY_TELEMETRY_TOKEN any Worker can read
+    every challenge's LLM/tool logs. When the variable is set, callers must send it as
+    `X-Telemetry-Token` (or `Authorization: Bearer`).
+    """
+    expected = os.environ.get("PROXY_TELEMETRY_TOKEN", "").strip()
+    if not expected:
+        return None
+    supplied = request.headers.get("x-telemetry-token", "").strip()
+    auth = request.headers.get("authorization", "")
+    if not supplied and auth.lower().startswith("bearer "):
+        supplied = auth[7:].strip()
+    if supplied and hmac.compare_digest(supplied, expected):
+        return None
+    return JSONResponse({"error": "telemetry token required"}, status_code=401)
+
+
 @app.get("/stats")
-def stats():
+def stats(request: Request):
+    denied = _telemetry_denied(request)
+    if denied is not None:
+        return denied
     _drain_telemetry_brief(0.08)
     now = time.monotonic()
     with LOCK:
@@ -1105,8 +1128,11 @@ def stats():
 
 
 @app.get("/tools")
-def recent_tools(qid: str | None = None, limit: int = 50):
+def recent_tools(request: Request, qid: str | None = None, limit: int = 50):
     """On-demand redacted tool-call summary ring buffer (zero Worker overhead)."""
+    denied = _telemetry_denied(request)
+    if denied is not None:
+        return denied
     _drain_telemetry_brief(0.08)
     lim = max(1, min(int(limit or 50), 120))
     with LOCK:
@@ -1127,8 +1153,11 @@ def recent_tools(qid: str | None = None, limit: int = 50):
 
 
 @app.get("/llm-logs")
-def recent_llm_logs(qid: str | None = None, limit: int = 40):
+def recent_llm_logs(request: Request, qid: str | None = None, limit: int = 40):
     """On-demand redacted per-question LLM prompt/thinking/answer timeline (async off-hot-path)."""
+    denied = _telemetry_denied(request)
+    if denied is not None:
+        return denied
     _drain_telemetry_brief(0.08)
     lim = max(1, min(int(limit or 40), 100))
     with LOCK:
@@ -1158,7 +1187,8 @@ def health():
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8100)
-    ap.add_argument("--host", default="0.0.0.0")
+    # Loopback by default: the proxy injects real API keys for any caller and has no auth of its own.
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--config", default=os.environ.get("PROXY_CONFIG") or None, help="YAML 代理配置文件")
     ap.add_argument("--route", action="append", default=[], help="name=upstream_url，可重复")
     ap.add_argument("--fallback", action="append", default=[], help="primary=backup1,backup2，可重复")

@@ -16,11 +16,16 @@ runtime:
   healthcheck_timeout: 60
   worker_healthcheck: startup_only
   prompt_group: competition
-  project_max_duration: 1200
+  # 兜底上限：单题时间预算由 race 总控按难度与 Flag 数统一控制（困难题 1080s，每多 1 个 Flag +360s）。
+  # 此值必须不小于总控最大预算，否则会提前截断多 Flag 题；仅用于总控异常时的最终兜底。
+  project_max_duration: 3600
   max_intent_failures: 3
   failure_backoff_base: 5
   unhealthy_retry_after: 120
   cleanup_orphans: true
+  # 项目进入 completed 后保留容器 180s 再归档删除：给 race 总控的多 Flag 门禁留出 /reopen 时间，
+  # 避免过早 complete 后容器内的文件、会话与立足点被删除。
+  completed_cleanup_grace: 180
 
 tasks:
   bootstrap:

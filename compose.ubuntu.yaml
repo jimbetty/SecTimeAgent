@@ -11,6 +11,8 @@ services:
   server:
     <<: *runtime
     container_name: cairn-ubuntu-server
+    # Listens on all interfaces (host network) so the cockpit can be opened from the LAN;
+    # `cairn serve` refuses to start unless CAIRN_ADMIN_TOKEN is set in .env.
     command: [/cairn/.venv/bin/cairn, serve, --host, 0.0.0.0, --no-access-log]
     environment:
       TZ: Asia/Shanghai
@@ -31,6 +33,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       PROXY_CONFIG: ${PROXY_CONFIG:-/config/proxy.yaml}
+      PROXY_TELEMETRY_TOKEN: ${PROXY_TELEMETRY_TOKEN:-}
       KIMI_API_KEY: ${KIMI_API_KEY:-}
       QWEN_TOKEN_PLAN_API_KEY: ${QWEN_TOKEN_PLAN_API_KEY:-}
       ALI_DASHSCOPE_API_KEY: ${ALI_DASHSCOPE_API_KEY:-}

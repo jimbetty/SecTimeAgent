@@ -359,6 +359,9 @@ def compute_four_states(
     elif oq_status == "running":
         sched_code = "running"
         sched_label = "调度执行中"
+    elif oq_status == "launching":
+        sched_code = "launching"
+        sched_label = "环境启动中"
     elif env_code in ("starting", "running"):
         # Hard invariant (D03): active environment without orchestrator record is external_active, NOT queued!
         sched_code = "external_active"
@@ -785,7 +788,7 @@ def compute_stall_signal(
     env_code = (states.get("env") or {}).get("code")
     if sched_code == "completed":
         return {"level": "ok", "label": "已完成", "reasons": []}
-    is_active = sched_code in ("running", "external_active") or env_code in ("starting", "running")
+    is_active = sched_code in ("running", "launching", "external_active") or env_code in ("starting", "running")
     if not is_active:
         return {"level": "ok", "label": "未运行", "reasons": []}
 

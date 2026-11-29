@@ -331,3 +331,80 @@ def test_startup_only_worker_healthcheck_runs_automatic_startup_check() -> None:
     loop.run_startup_healthchecks()
 
     assert calls == [False]
+
+
+def test_completed_container_cleanup_waits_for_grace_period(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from cairn.dispatcher.scheduler import loop as loop_mod
+
+    now = {"t": 1000.0}
+    monkeypatch.setattr(loop_mod.time, "monotonic", lambda: now["t"])
+
+    class FakeManager:
+        def container_name(self, project_id: str) -> str:
+            return f"cairn-{project_id}"
+
+        def needs_completed_cleanup(self, _project_id: str) -> bool:
+            return True
+
+        def cleanup_completed(self, _project_id: str) -> bool:
+            return True
+
+    submitted: list[str] = []
+
+    class FakeExecutor:
+        def submit(self, fn, project_id):
+            submitted.append(project_id)
+            return Future()
+
+    loop = _loop()
+    loop.config = SimpleNamespace(runtime=SimpleNamespace(completed_cleanup_grace=180))
+    loop.container_manager = FakeManager()
+    loop.cleanup_executor = FakeExecutor()
+
+    loop._cleanup_completed_containers([_summary("proj_done", "completed")])
+    assert submitted == [], "container removed immediately; a premature completion could not be reopened in place"
+
+    now["t"] += 120
+    loop._cleanup_completed_containers([_summary("proj_done", "completed")])
+    assert submitted == []
+
+    # Reopened (active again) before the grace period ended: the window restarts on the next completion.
+    loop._cleanup_completed_containers([_summary("proj_done", "active")])
+    now["t"] += 100
+    loop._cleanup_completed_containers([_summary("proj_done", "completed")])
+    assert submitted == []
+
+    now["t"] += 181
+    loop._cleanup_completed_containers([_summary("proj_done", "completed")])
+    assert submitted == ["proj_done"]
+
+
+def test_completed_container_cleanup_is_immediate_without_grace() -> None:
+    from types import SimpleNamespace
+
+    class FakeManager:
+        def container_name(self, project_id: str) -> str:
+            return f"cairn-{project_id}"
+
+        def needs_completed_cleanup(self, _project_id: str) -> bool:
+            return True
+
+        def cleanup_completed(self, _project_id: str) -> bool:
+            return True
+
+    submitted: list[str] = []
+
+    class FakeExecutor:
+        def submit(self, fn, project_id):
+            submitted.append(project_id)
+            return Future()
+
+    loop = _loop()
+    loop.config = SimpleNamespace(runtime=SimpleNamespace(completed_cleanup_grace=0))
+    loop.container_manager = FakeManager()
+    loop.cleanup_executor = FakeExecutor()
+
+    loop._cleanup_completed_containers([_summary("proj_done", "completed")])
+    assert submitted == ["proj_done"]

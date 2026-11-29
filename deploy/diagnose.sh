@@ -11,8 +11,9 @@ docker ps -a --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
 
 echo -e "\n=== 3. SERVICE HEALTH ==="
 curl -s --max-time 3 http://127.0.0.1:8000/health; echo ""
-curl -s --max-time 3 http://127.0.0.1:8100/stats; echo ""
-curl -s --max-time 3 http://127.0.0.1:8098/bridge/health; echo ""
+# Optional tokens: export CAIRN_ADMIN_TOKEN / PROXY_TELEMETRY_TOKEN (e.g. `set -a; . ./.env; set +a`)
+curl -s --max-time 3 ${PROXY_TELEMETRY_TOKEN:+-H "X-Telemetry-Token: ${PROXY_TELEMETRY_TOKEN}"} http://127.0.0.1:8100/stats; echo ""
+curl -s --max-time 3 ${CAIRN_ADMIN_TOKEN:+-H "Authorization: Bearer ${CAIRN_ADMIN_TOKEN}"} http://127.0.0.1:8098/bridge/health; echo ""
 
 echo -e "\n=== 4. ORCHESTRATOR STATE ==="
 [ -f runtime/race-orchestrator-state.json ] && cat runtime/race-orchestrator-state.json || echo "(no state file yet)"

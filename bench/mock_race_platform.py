@@ -371,6 +371,8 @@ class MockRacePlatformState:
         self.cairn_url = cairn_url.rstrip("/") if cairn_url else None
         self.cairn_admin_token = cairn_admin_token
         self.proxy_url = proxy_url.rstrip("/") if proxy_url else None
+        _telemetry_token = os.environ.get("PROXY_TELEMETRY_TOKEN", "").strip()
+        self.proxy_headers = {"X-Telemetry-Token": _telemetry_token} if _telemetry_token else {}
         self.orch_state_file = orch_state_file
         self.secret_patterns = [s for s in (secret_patterns or []) if s]
         self.human_ref_store = human_ref_store
@@ -1376,7 +1378,7 @@ class MockRacePlatformState:
             }
         else:
             try:
-                sr = requests.get(f"{self.proxy_url}/stats", timeout=1.5)
+                sr = requests.get(f"{self.proxy_url}/stats", headers=self.proxy_headers, timeout=1.5)
                 hr = requests.get(f"{self.proxy_url}/health", timeout=1.5)
                 if sr.status_code == 200:
                     self._last_ok["proxy"] = now_ts
@@ -1838,7 +1840,7 @@ class MockRacePlatformState:
                     "resources": q["resources"],
                 }
                 for q in questions_view
-                if q["states"]["schedule"]["code"] in ("running", "external_active")
+                if q["states"]["schedule"]["code"] in ("running", "launching", "external_active")
                 or q["states"]["env"]["code"] in ("starting", "running")
             ]
 
@@ -2197,7 +2199,7 @@ class MockRacePlatformState:
                 "observed_at": cockpit_models.iso_utc(now_ts),
             }
         try:
-            r = requests.get(f"{self.proxy_url}/tools", params={"qid": qid, "limit": limit}, timeout=1.5)
+            r = requests.get(f"{self.proxy_url}/tools", params={"qid": qid, "limit": limit}, headers=self.proxy_headers, timeout=1.5)
             if r.status_code != 200:
                 return {
                     "available": False,
@@ -2212,7 +2214,7 @@ class MockRacePlatformState:
             # Fallback to global recent tools only as an explicit note if qid wasn't tagged yet
             fallback_used = False
             if not items:
-                rg = requests.get(f"{self.proxy_url}/tools", params={"limit": min(limit, 30)}, timeout=1.5)
+                rg = requests.get(f"{self.proxy_url}/tools", params={"limit": min(limit, 30)}, headers=self.proxy_headers, timeout=1.5)
                 if rg.status_code == 200:
                     g_items = [t for t in (rg.json().get("tools") or []) if not t.get("qid")]
                     if g_items:
@@ -2267,7 +2269,7 @@ class MockRacePlatformState:
                 "observed_at": cockpit_models.iso_utc(now_ts),
             }
         try:
-            r = requests.get(f"{self.proxy_url}/llm-logs", params={"qid": qid, "limit": limit}, timeout=1.5)
+            r = requests.get(f"{self.proxy_url}/llm-logs", params={"qid": qid, "limit": limit}, headers=self.proxy_headers, timeout=1.5)
             if r.status_code != 200:
                 return {
                     "available": False,
@@ -2281,7 +2283,7 @@ class MockRacePlatformState:
             turns = list(data.get("turns") or [])
             fallback_used = False
             if not turns:
-                rg = requests.get(f"{self.proxy_url}/llm-logs", params={"limit": min(limit, 25)}, timeout=1.5)
+                rg = requests.get(f"{self.proxy_url}/llm-logs", params={"limit": min(limit, 25)}, headers=self.proxy_headers, timeout=1.5)
                 if rg.status_code == 200:
                     g_turns = [t for t in (rg.json().get("turns") or []) if not t.get("qid")]
                     if g_turns:

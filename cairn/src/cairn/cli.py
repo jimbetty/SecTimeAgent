@@ -1,3 +1,5 @@
+import ipaddress
+import os
 from pathlib import Path
 
 import click
@@ -25,8 +27,20 @@ def main():
 )
 @click.option("--log-level", default="info", show_default=True, help="Uvicorn log level")
 @click.option("--access-log/--no-access-log", default=True, show_default=True, help="Enable Uvicorn access log")
-def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
+@click.option(
+    "--allow-unauthenticated",
+    is_flag=True,
+    envvar="CAIRN_ALLOW_UNAUTHENTICATED",
+    help="Allow a non-loopback --host without CAIRN_ADMIN_TOKEN (only behind a loopback-only port mapping)",
+)
+def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool, allow_unauthenticated: bool):
     """Start the Cairn API server."""
+    if not _is_loopback_host(host) and not os.environ.get("CAIRN_ADMIN_TOKEN", "").strip() and not allow_unauthenticated:
+        raise click.ClickException(
+            f"refusing to listen on {host} without CAIRN_ADMIN_TOKEN: anyone on the network could read and "
+            "control every project. Set CAIRN_ADMIN_TOKEN, bind --host 127.0.0.1, or pass "
+            "--allow-unauthenticated if the port is only published on loopback."
+        )
     db.configure(Path(db_path))
     from cairn.server.app import app
 
@@ -37,6 +51,15 @@ def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
         log_level=log_level.lower(),
         access_log=access_log,
     )
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip().strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 @main.command()
@@ -80,6 +103,12 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
 @click.option("--start-at", envvar="RACE_START_AT", default=None, help="ISO-8601 scheduled start time")
 @click.option("--end-at", envvar="RACE_END_AT", default=None, help="ISO-8601 hard stop time")
 @click.option("--state-file", default="runtime/race-orchestrator-state.json", show_default=True)
+@click.option("--budget-easy", envvar="RACE_BUDGET_EASY", default=480, type=int, show_default=True, help="Per-run budget (s) for difficulty 1")
+@click.option("--budget-medium", envvar="RACE_BUDGET_MEDIUM", default=720, type=int, show_default=True, help="Per-run budget (s) for difficulty 2")
+@click.option("--budget-hard", envvar="RACE_BUDGET_HARD", default=1080, type=int, show_default=True, help="Per-run budget (s) for difficulty 3")
+@click.option("--extra-budget-per-flag", envvar="RACE_EXTRA_BUDGET_PER_FLAG", default=360, type=int, show_default=True, help="Extra budget (s) for each flag beyond the first")
+@click.option("--stale-timeout", envvar="RACE_STALE_TIMEOUT", default=600, type=int, show_default=True, help="Suspend a run this long (s) after its last new flag")
+@click.option("--scene-cap-cooldown", envvar="RACE_SCENE_CAP_COOLDOWN", default=60.0, type=float, show_default=True, help="Pause new scene launches this long (s) after AD-162006")
 @click.option("--log-level", default="INFO", show_default=True)
 def race(
     race_base_url: str,
@@ -94,6 +123,12 @@ def race(
     start_at: str | None,
     end_at: str | None,
     state_file: str,
+    budget_easy: int,
+    budget_medium: int,
+    budget_hard: int,
+    extra_budget_per_flag: int,
+    stale_timeout: int,
+    scene_cap_cooldown: float,
     log_level: str,
 ):
     """Run the official AI-Race master orchestrator and zero-leak submission bridge."""
@@ -113,5 +148,11 @@ def race(
         start_at=start_at,
         end_at=end_at,
         state_file=state_file,
+        base_budget_easy_sec=budget_easy,
+        base_budget_medium_sec=budget_medium,
+        base_budget_hard_sec=budget_hard,
+        extra_budget_per_flag_sec=extra_budget_per_flag,
+        stale_timeout_sec=stale_timeout,
+        scene_cap_cooldown_sec=scene_cap_cooldown,
     )
     RaceOrchestrator(cfg).run()

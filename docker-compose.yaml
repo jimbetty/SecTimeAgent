@@ -6,7 +6,10 @@ services:
     image: cairn-app
     container_name: cairn-server
     ports:
-      - "8000:8000"
+      # Published on host loopback only: the server has no admin token in this setup.
+      - "127.0.0.1:8000:8000"
+    environment:
+      CAIRN_ALLOW_UNAUTHENTICATED: "1"
     volumes:
       - ./datas/cairn/:/root/.local/share/cairn/
     healthcheck:

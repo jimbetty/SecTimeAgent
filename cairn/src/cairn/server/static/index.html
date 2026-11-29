@@ -1159,10 +1159,34 @@ function cairnApp() {
       }
     },
 
+    adminToken() {
+      try { return localStorage.getItem('cairn.adminToken') || ''; } catch { return ''; }
+    },
+
+    // fetch() that sends the CAIRN_ADMIN_TOKEN (stored in localStorage) and asks for it on 401.
+    async authFetch(path, opts = {}, retried = false) {
+      const sentToken = this.adminToken();
+      const headers = { ...(opts.headers || {}) };
+      if (sentToken) headers['Authorization'] = `Bearer ${sentToken}`;
+      const r = await fetch(path, { ...opts, headers });
+      if (r.status !== 401 || retried) return r;
+      const current = this.adminToken();
+      if (current && current !== sentToken) return this.authFetch(path, opts, true);
+      const declinedAt = window.__cairnAuthDeclinedAt || 0;
+      if (Date.now() - declinedAt < 60000) return r;
+      const entered = window.prompt('Cairn 服务端已启用管理鉴权，请输入 CAIRN_ADMIN_TOKEN（仅保存在本浏览器）：');
+      if (!entered || !entered.trim()) {
+        window.__cairnAuthDeclinedAt = Date.now();
+        return r;
+      }
+      try { localStorage.setItem('cairn.adminToken', entered.trim()); } catch {}
+      return this.authFetch(path, opts, true);
+    },
+
     async api(method, path, body) {
       const opts = { method, headers: { 'Content-Type': 'application/json' } };
       if (body) opts.body = JSON.stringify(body);
-      const r = await fetch(path, opts);
+      const r = await this.authFetch(path, opts);
       if (r.status === 204) return null;
       const data = await r.json();
       if (!r.ok) {
@@ -1175,7 +1199,7 @@ function cairnApp() {
     },
 
     async fetchText(path) {
-      const r = await fetch(path);
+      const r = await this.authFetch(path);
       const text = await r.text();
       if (!r.ok) {
         let detail = text;

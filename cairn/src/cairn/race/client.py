@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -20,6 +21,10 @@ ERR_NO_SCENE = "AD-161003"
 ERR_INVALID_TOKEN = "AD-160019"
 ERR_PARAM_OR_MISSING = "AD-160003"
 ERR_SCENE_CREATE_FAIL = "AD-160013"
+# Local (non-platform) codes
+ERR_SCENE_ABORTED = "SCENE_START_ABORTED"
+ERR_ATTACHMENT_TOO_LARGE = "ATTACHMENT_TOO_LARGE"
+ERR_DOWNLOAD_ABORTED = "DOWNLOAD_ABORTED"
 
 WAIT_SECONDS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*秒")
 
@@ -228,15 +233,43 @@ class OfficialRaceClient:
                 }
             raise
 
-    def download_attachment(self, url: str, dest_path: Path) -> Path:
-        """Download attachment using full URL with NO Authorization header (per API_接入.md §7)."""
+    def download_attachment(
+        self,
+        url: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> Path:
+        """Download attachment using full URL with NO Authorization header (per API_接入.md §7).
+
+        Writes to a temporary ``.part`` file and renames it into place, so a Worker never sees a
+        partial file; aborts (and removes the partial file) once ``max_bytes`` is exceeded or
+        ``should_abort`` returns True (checked per chunk, so shutdown is not held up by a download).
+        """
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._session().get(url, stream=True, timeout=max(30.0, self._timeout)) as resp:
-            resp.raise_for_status()
-            with dest_path.open("wb") as fh:
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if chunk:
+        tmp_path = dest_path.with_name(dest_path.name + ".part")
+        written = 0
+        try:
+            with self._session().get(url, stream=True, timeout=max(30.0, self._timeout)) as resp:
+                resp.raise_for_status()
+                declared = str(resp.headers.get("Content-Length") or "")
+                if max_bytes is not None and declared.isdigit() and int(declared) > max_bytes:
+                    raise RaceApiError(ERR_ATTACHMENT_TOO_LARGE, f"attachment is {declared} bytes (limit {max_bytes})")
+                with tmp_path.open("wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if not chunk:
+                            continue
+                        if should_abort is not None and should_abort():
+                            raise RaceApiError(ERR_DOWNLOAD_ABORTED, f"download of {dest_path.name} aborted")
+                        written += len(chunk)
+                        if max_bytes is not None and written > max_bytes:
+                            raise RaceApiError(ERR_ATTACHMENT_TOO_LARGE, f"attachment exceeds {max_bytes} bytes")
                         fh.write(chunk)
+            os.replace(tmp_path, dest_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return dest_path
 
     def ensure_scene_running(
@@ -245,13 +278,21 @@ class OfficialRaceClient:
         *,
         wait_timeout: float = 120.0,
         poll_interval: float = 3.0,
+        should_abort: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Start scene and wait until scene_status == 1 with valid addresses.
 
         Handles scene_status == 20 recovery: question_stop -> wait for 3 -> question_start.
+        ``should_abort`` is checked before every poll; when it returns True the wait ends with
+        ``SCENE_START_ABORTED`` (the caller decides whether to stop the scene).
         """
         qid = str(question_id)
         deadline = time.monotonic() + wait_timeout
+
+        def pause() -> None:
+            if should_abort is not None and should_abort():
+                raise RaceApiError(ERR_SCENE_ABORTED, f"scene start for question {qid} aborted")
+            time.sleep(poll_interval)
         info = self.question_instance_info(qid)
         status = info.get("scene_status")
 
@@ -268,7 +309,7 @@ class OfficialRaceClient:
             LOG.warning("scene_status=20 detected for question=%s; stopping to recover", qid)
             self.question_stop(qid)
             while time.monotonic() < deadline:
-                time.sleep(poll_interval)
+                pause()
                 info = self.question_instance_info(qid)
                 status = info.get("scene_status")
                 if status == 3:
@@ -280,7 +321,7 @@ class OfficialRaceClient:
             self.question_start(qid)
 
         while time.monotonic() < deadline:
-            time.sleep(poll_interval)
+            pause()
             info = self.question_instance_info(qid)
             status = info.get("scene_status")
             if status == 1 and info.get("scene_addresses"):
@@ -300,7 +341,7 @@ class OfficialRaceClient:
                 )
                 self.question_stop(qid)
                 while time.monotonic() < deadline:
-                    time.sleep(poll_interval)
+                    pause()
                     info = self.question_instance_info(qid)
                     if info.get("scene_status") == 3:
                         self.question_start(qid)
@@ -332,28 +373,53 @@ class StreamableMCPClient:
             h["Mcp-Session-Id"] = self._session_id
         return h
 
-    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
-        self._req_id += 1
-        body: dict[str, Any] = {"jsonrpc": "2.0", "id": self._req_id, "method": method}
-        if params is not None:
-            body["params"] = params
+    def _post(self, body: dict[str, Any]):
         resp = self._http.post(self.mcp_url, headers=self._headers(), json=body, timeout=self._timeout)
         if resp.headers.get("Mcp-Session-Id"):
             self._session_id = resp.headers["Mcp-Session-Id"]
         resp.raise_for_status()
+        return resp
+
+    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._req_id += 1
+        req_id = self._req_id
+        body: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            body["params"] = params
+        resp = self._post(body)
         ctype = resp.headers.get("content-type", "")
         if "text/event-stream" in ctype:
+            # The stream may carry notifications/requests before the response: match on our id.
+            message: dict[str, Any] | None = None
             for line in resp.text.splitlines():
                 line = line.strip()
-                if line.startswith("data:"):
-                    payload = line[5:].strip()
-                    if payload:
-                        return json.loads(payload)
-            raise RaceApiError("MCP_EMPTY_SSE", "empty SSE response from MCP server")
-        return resp.json()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload:
+                    continue
+                try:
+                    candidate = json.loads(payload)
+                except ValueError:
+                    continue
+                if isinstance(candidate, dict) and candidate.get("id") == req_id:
+                    message = candidate
+                    break
+            if message is None:
+                raise RaceApiError("MCP_EMPTY_SSE", f"no response with id={req_id} in SSE stream from MCP server")
+        else:
+            message = resp.json()
+        if not isinstance(message, dict):
+            raise RaceApiError("MCP_INVALID_RESPONSE", f"unexpected JSON-RPC payload for {method}")
+        error = message.get("error")
+        if error:
+            code = error.get("code") if isinstance(error, dict) else None
+            text = error.get("message") if isinstance(error, dict) else str(error)
+            raise RaceApiError("MCP_RPC_ERROR", f"{method} failed: {text}", detail=f"code={code}")
+        return message
 
     def initialize(self) -> dict[str, Any]:
-        return self._rpc(
+        result = self._rpc(
             "initialize",
             {
                 "protocolVersion": "2024-11-05",
@@ -361,6 +427,13 @@ class StreamableMCPClient:
                 "clientInfo": {"name": "cairn-race", "version": "1.0.0"},
             },
         )
+        # Required by the MCP lifecycle before further requests. Best effort: a server that rejects
+        # the notification must not break the fallback channel, which worked without it before.
+        try:
+            self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except requests.RequestException as exc:
+            LOG.warning("MCP notifications/initialized was not accepted: %s", exc)
+        return result
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         if not self._session_id:
