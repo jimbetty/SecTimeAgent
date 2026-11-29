@@ -65,6 +65,7 @@ class DispatcherLoop:
         self._log_state: dict[str, tuple[int, str, tuple[object, ...]]] = {}
         self._cleanup_pending: set[str] = set()
         self._inactive_cleanup_done: dict[str, str] = {}
+        self._completed_seen_at: dict[str, float] = {}
         self.project_cursor = 0
         self._settings_checked = False
         self._startup_healthchecks_checked = False
@@ -804,10 +805,23 @@ class DispatcherLoop:
                 LOG.exception("task crashed project=%s task=%s worker=%s", task.project_id, task.task_type, task.worker_name)
 
     def _cleanup_completed_containers(self, summaries: list[ProjectSummary]) -> None:
+        cfg_runtime = getattr(getattr(self, "config", None), "runtime", None)
+        grace = getattr(cfg_runtime, "completed_cleanup_grace", 0) or 0
+        seen = getattr(self, "_completed_seen_at", None)
+        if seen is None:
+            seen = self._completed_seen_at = {}
+        completed_ids = {summary.id for summary in summaries if summary.status == "completed"}
+        for project_id in list(seen):
+            if project_id not in completed_ids:
+                seen.pop(project_id, None)  # reopened or deleted: restart the grace window next time
+        now = time.monotonic()
         for summary in summaries:
             if summary.status != "completed":
                 continue
             if self._inactive_cleanup_done.get(summary.id) == summary.status:
+                continue
+            first_seen = seen.setdefault(summary.id, now)
+            if grace and now - first_seen < grace:
                 continue
             container_name = self.container_manager.container_name(summary.id)
             if container_name in self._cleanup_pending:
