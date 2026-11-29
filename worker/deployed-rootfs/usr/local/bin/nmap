@@ -1,14 +1,20 @@
 #!/bin/sh
 # Transparent nmap wrapper for unprivileged Docker containers.
-# Injects --unprivileged (TCP connect scan) unless the caller explicitly requests
-# a raw-socket scan mode or privilege flag, avoiding "Couldn't open a raw socket" failures.
-REAL_NMAP="/usr/bin/nmap"
+# Injects --unprivileged (TCP connect scan) unless the caller explicitly requests a raw-socket
+# scan mode, OS detection, a raw-socket ping type or a privilege flag, avoiding
+# "Couldn't open a raw socket" failures. Combined short options such as -sSV or -sUV are
+# recognised, as is -A (which implies -O).
+REAL_NMAP="${CAIRN_REAL_NMAP:-/usr/bin/nmap}"
 [ -x "$REAL_NMAP" ] || REAL_NMAP="/usr/lib/nmap/nmap"
 
 NEED_UNPRIV=1
 for arg in "$@"; do
   case "$arg" in
-    --unprivileged|--privileged|-sS|-sU|-sA|-sW|-sM|-sN|-sF|-sX|-sO|-sY|-sZ|-O|-PE|-PP|-PM|-PR)
+    --unprivileged|--privileged|--traceroute|-A|-O*|--osscan-*|-P[EPMROUY]*)
+      NEED_UNPRIV=0
+      break
+      ;;
+    -s*[SUAWMNFXOYZI]*)
       NEED_UNPRIV=0
       break
       ;;

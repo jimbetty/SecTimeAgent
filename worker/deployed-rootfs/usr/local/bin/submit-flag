@@ -6,16 +6,27 @@ The team's real AGENT_TOKEN never enters the Worker container.
 
 Usage:
   submit-flag 'flag{...}'
+  printf '%s' "$FLAG" | submit-flag -      # flag read from stdin (safe for quotes/special chars)
   submit-flag --progress
+
+Exit codes: 0 accepted request (see JSON), 1 rejected/HTTP error, 2 usage/config error,
+3 bridge unreachable (network error or timeout; the flag was NOT submitted, retry).
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
+
+EXIT_UNREACHABLE = 3
+
+
+class BridgeUnreachable(Exception):
+    pass
 
 
 def _request(url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
@@ -37,31 +48,53 @@ def _request(url: str, token: str, payload: dict | None = None) -> tuple[int, di
         except Exception:
             body = {"error": raw}
         return exc.code, body
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise BridgeUnreachable(f"{type(exc).__name__}: {reason}") from exc
+
+
+def _print(body: dict) -> None:
+    print(json.dumps(body, ensure_ascii=False, indent=2))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Submit a flag or check multi-flag progress via Cairn race_bridge.")
-    ap.add_argument("flag", nargs="?", help="Exact flag string to submit")
+    ap.add_argument("flag", nargs="?", help="Exact flag string to submit, or '-' to read it from stdin")
     ap.add_argument("--progress", action="store_true", help="Query authoritative solved/total flag progress")
     ap.add_argument("--bridge", default=os.environ.get("CAIRN_BRIDGE_URL", "http://127.0.0.1:8098"))
     ap.add_argument("--token", default=os.environ.get("CAIRN_PROJECT_TOKEN", ""))
     args = ap.parse_args()
 
     if not args.token:
-        print(json.dumps({"ok": False, "error": "CAIRN_PROJECT_TOKEN is not set"}))
+        _print({"ok": False, "error": "CAIRN_PROJECT_TOKEN is not set"})
         return 2
 
     base = args.bridge.rstrip("/")
-    if args.progress:
-        status, body = _request(f"{base}/bridge/progress", args.token)
-        print(json.dumps(body, ensure_ascii=False, indent=2))
-        return 0 if status == 200 else 1
+    try:
+        if args.progress:
+            status, body = _request(f"{base}/bridge/progress", args.token)
+            _print(body)
+            return 0 if status == 200 else 1
 
-    if not args.flag:
-        ap.error("provide a flag string or --progress")
+        flag = args.flag
+        if flag == "-":
+            flag = sys.stdin.read()
+        if not flag or not flag.strip():
+            ap.error("provide a flag string, '-' to read it from stdin, or --progress")
 
-    status, body = _request(f"{base}/bridge/submit", args.token, {"flag": args.flag.strip()})
-    print(json.dumps(body, ensure_ascii=False, indent=2))
+        status, body = _request(f"{base}/bridge/submit", args.token, {"flag": flag.strip()})
+    except BridgeUnreachable as exc:
+        _print(
+            {
+                "ok": False,
+                "error": "bridge unreachable",
+                "detail": str(exc),
+                "submitted": False,
+                "hint": "The flag was NOT submitted. Retry shortly; do not treat this as a wrong flag.",
+            }
+        )
+        return EXIT_UNREACHABLE
+    _print(body)
     return 0 if (status == 200 and body.get("ok")) else 1
 
 

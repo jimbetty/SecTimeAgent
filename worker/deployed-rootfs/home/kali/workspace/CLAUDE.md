@@ -8,6 +8,8 @@
 # Flag 提交与多 Flag 规则（核心）
 * **统一提交入口**：使用内置零凭据泄露命令 `submit-flag`（`CAIRN_BRIDGE_URL` 与 `CAIRN_PROJECT_TOKEN` 见题面 Hints；不要自行调用外部平台接口，也不要调用 `question_start`/`question_stop`——场景由宿主机总控统一托管）：
   * 提交 Flag：`CAIRN_BRIDGE_URL=... CAIRN_PROJECT_TOKEN=... submit-flag 'flag{...}'`
+  * Flag 含单引号等特殊字符时改用标准输入：`printf '%s' "$FLAG" | CAIRN_BRIDGE_URL=... CAIRN_PROJECT_TOKEN=... submit-flag -`
+  * 退出码 3 / `"error": "bridge unreachable"` 表示提交桥暂时不可达、**Flag 并未提交**，稍后重试，不要当作错误 Flag
   * 查询进度：`CAIRN_BRIDGE_URL=... CAIRN_PROJECT_TOKEN=... submit-flag --progress`
 * **一题多 Flag（交一个得一个）**：
   * 每发现一个确凿 Flag **立刻调用 `submit-flag` 锁分**，不要攒到最后
