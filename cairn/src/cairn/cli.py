@@ -80,6 +80,12 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
 @click.option("--start-at", envvar="RACE_START_AT", default=None, help="ISO-8601 scheduled start time")
 @click.option("--end-at", envvar="RACE_END_AT", default=None, help="ISO-8601 hard stop time")
 @click.option("--state-file", default="runtime/race-orchestrator-state.json", show_default=True)
+@click.option("--budget-easy", envvar="RACE_BUDGET_EASY", default=480, type=int, show_default=True, help="Per-run budget (s) for difficulty 1")
+@click.option("--budget-medium", envvar="RACE_BUDGET_MEDIUM", default=720, type=int, show_default=True, help="Per-run budget (s) for difficulty 2")
+@click.option("--budget-hard", envvar="RACE_BUDGET_HARD", default=1080, type=int, show_default=True, help="Per-run budget (s) for difficulty 3")
+@click.option("--extra-budget-per-flag", envvar="RACE_EXTRA_BUDGET_PER_FLAG", default=360, type=int, show_default=True, help="Extra budget (s) for each flag beyond the first")
+@click.option("--stale-timeout", envvar="RACE_STALE_TIMEOUT", default=600, type=int, show_default=True, help="Suspend a run this long (s) after its last new flag")
+@click.option("--scene-cap-cooldown", envvar="RACE_SCENE_CAP_COOLDOWN", default=60.0, type=float, show_default=True, help="Pause new scene launches this long (s) after AD-162006")
 @click.option("--log-level", default="INFO", show_default=True)
 def race(
     race_base_url: str,
@@ -94,6 +100,12 @@ def race(
     start_at: str | None,
     end_at: str | None,
     state_file: str,
+    budget_easy: int,
+    budget_medium: int,
+    budget_hard: int,
+    extra_budget_per_flag: int,
+    stale_timeout: int,
+    scene_cap_cooldown: float,
     log_level: str,
 ):
     """Run the official AI-Race master orchestrator and zero-leak submission bridge."""
@@ -113,5 +125,11 @@ def race(
         start_at=start_at,
         end_at=end_at,
         state_file=state_file,
+        base_budget_easy_sec=budget_easy,
+        base_budget_medium_sec=budget_medium,
+        base_budget_hard_sec=budget_hard,
+        extra_budget_per_flag_sec=extra_budget_per_flag,
+        stale_timeout_sec=stale_timeout,
+        scene_cap_cooldown_sec=scene_cap_cooldown,
     )
     RaceOrchestrator(cfg).run()
