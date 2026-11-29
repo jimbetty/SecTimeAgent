@@ -1,3 +1,5 @@
+import ipaddress
+import os
 from pathlib import Path
 
 import click
@@ -25,8 +27,20 @@ def main():
 )
 @click.option("--log-level", default="info", show_default=True, help="Uvicorn log level")
 @click.option("--access-log/--no-access-log", default=True, show_default=True, help="Enable Uvicorn access log")
-def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
+@click.option(
+    "--allow-unauthenticated",
+    is_flag=True,
+    envvar="CAIRN_ALLOW_UNAUTHENTICATED",
+    help="Allow a non-loopback --host without CAIRN_ADMIN_TOKEN (only behind a loopback-only port mapping)",
+)
+def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool, allow_unauthenticated: bool):
     """Start the Cairn API server."""
+    if not _is_loopback_host(host) and not os.environ.get("CAIRN_ADMIN_TOKEN", "").strip() and not allow_unauthenticated:
+        raise click.ClickException(
+            f"refusing to listen on {host} without CAIRN_ADMIN_TOKEN: anyone on the network could read and "
+            "control every project. Set CAIRN_ADMIN_TOKEN, bind --host 127.0.0.1, or pass "
+            "--allow-unauthenticated if the port is only published on loopback."
+        )
     db.configure(Path(db_path))
     from cairn.server.app import app
 
@@ -37,6 +51,15 @@ def serve(host: str, port: int, db_path: str, log_level: str, access_log: bool):
         log_level=log_level.lower(),
         access_log=access_log,
     )
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip().strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 @main.command()
