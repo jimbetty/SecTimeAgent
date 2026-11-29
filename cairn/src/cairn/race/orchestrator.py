@@ -401,6 +401,8 @@ class RaceOrchestrator:
             url = str(att.get("url") or "").strip()
             if not url:
                 continue
+            if self._stop_event.is_set():
+                break
             fname = _safe_attachment_name(att.get("name"), idx)
             if fname in used:
                 fname = f"{idx}-{fname}"
@@ -418,7 +420,12 @@ class RaceOrchestrator:
                     )
                     described.append(f"{fname} (url={url}; not downloaded: low disk space)")
                     continue
-                saved = self.race.download_attachment(url, att_dir / fname, max_bytes=self.config.max_attachment_bytes)
+                saved = self.race.download_attachment(
+                    url,
+                    att_dir / fname,
+                    max_bytes=self.config.max_attachment_bytes,
+                    should_abort=self._stop_event.is_set,
+                )
                 described.append(f"{fname} (url={url}, local={saved})")
             except Exception as exc:
                 LOG.warning("attachment download failed qid=%s url=%s err=%s", question_id, url, exc)
@@ -440,14 +447,31 @@ class RaceOrchestrator:
                     self._safe_stop_scene(qid)
                 continue
             try:
-                addresses, local_attachments = fut.result()
-            except RaceApiError as exc:
-                self._handle_launch_error(q, exc, prev_status)
-                continue
-            except Exception as exc:
-                self._handle_launch_error(q, RaceApiError("LAUNCH_ERROR", str(exc)), prev_status)
-                continue
-            self._complete_launch(q, addresses, local_attachments, prev_status)
+                try:
+                    addresses, local_attachments = fut.result()
+                except RaceApiError as exc:
+                    self._handle_launch_error(q, exc, prev_status)
+                    continue
+                except Exception as exc:
+                    self._handle_launch_error(q, RaceApiError("LAUNCH_ERROR", str(exc)), prev_status)
+                    continue
+                self._complete_launch(q, addresses, local_attachments, prev_status)
+            except Exception:
+                # The future is already gone from _launches: never leave the question stuck in
+                # "launching" (it would hold its slot forever and never be retried).
+                LOG.exception("finishing launch failed qid=%s; releasing and backing off", qid)
+                self._abandon_launch(q, prev_status)
+
+    def _abandon_launch(self, q: TrackedQuestion, prev_status: str) -> None:
+        if q.project_id and q.status != "running":
+            self._step(True, f"stop project {q.project_id}", lambda pid=q.project_id: self._stop_project(pid))
+            self.bridge.unregister_project(q.project_id)
+            q.project_id = None
+        if q.has_scene and q.status != "running":
+            self._step(True, f"stop scene {q.question_id}", lambda: self._safe_stop_scene(q.question_id))
+        if q.status == "launching":
+            q.status = prev_status
+        q.next_retry_at = time.monotonic() + self.config.launch_retry_cooldown_sec
 
     def _handle_launch_error(self, q: TrackedQuestion, exc: RaceApiError, prev_status: str) -> None:
         if exc.code == ERR_SCENE_LIMIT:
@@ -532,7 +556,13 @@ class RaceOrchestrator:
             q.status = prev_status
             return False
 
-        pid = resp.data["project"]["id"]
+        try:
+            pid = resp.data["project"]["id"]
+        except (KeyError, TypeError):
+            self.bridge.unregister_token(pre_binding.token)
+            raise
+        # Record the project immediately so _abandon_launch can stop it if a later step fails.
+        q.project_id = pid
         self.bridge.register_project(
             pid,
             q.question_id,

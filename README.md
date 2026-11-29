@@ -11,14 +11,14 @@
   - 支持 **分阶段放题** 周期轮询、**2 在线场景 + 2 纯附件** 双池并行（遇 `AD-162006` 暂停新场景 60s 后自动恢复并发；场景启动失败立即释放场景并冷却重试）、按难度/分值/解出人数优先级队列、超时挂起与尾盘回访队列。
   - 单题预算按难度（480 / 720 / 1080s）与 Flag 数（每多 1 个 +360s）计算；停滞超时（默认 600s）仅在本轮已出 Flag 后才生效，不会提前截断中/难题预算。均可通过 `cairn race --budget-* / --stale-timeout` 调整。
   - 支持 `--start-at` / `--end-at` 与 `systemd` 定时器，锁机状态下 `08:30` 自动开赛、`12:30` 自动收尾（到点或收到 `SIGTERM` 时停止所有运行中项目、注销提交 Token 并释放平台场景）。
-  - 重启安全：总控启动时自动停止上一进程遗留的 `race-*` 孤儿项目，并从 1 小时内的状态文件恢复各题状态、尝试次数与 reopen 计数。
+  - 重启安全：总控启动时自动停止上一进程遗留的 `race-*` 孤儿项目，并从 1 小时内的状态文件恢复各题状态、尝试次数与 reopen 计数。（标题以 `race-` 开头的 active 项目一律视为总控所有，人工建项目请勿使用该前缀。）
 - **一题多 Flag 权威门禁（交一个锁一个，杜绝早退）**
   - Worker 每发现一个 Flag 立即通过 `submit-flag` 锁分；宿主机 `race_bridge` 实时拉取官方权威进度 `current_user_solved / total_flag_num`。
   - 若智能体在 `current_user_solved < total_flag_num` 时提前输出 `complete`，总控自动拦截并调用 Cairn `/reopen` 注入 `[MULTI_FLAG_GATE]` 反馈继续深挖剩余 Flag。
 - **零凭据泄露安全隔离（适配公开审计日志）**
   - **模型 API Key 宿主机托管**：`bench/token_proxy.py` 在宿主机从 `.env` 注入真实 Key 并剥离占位符，Worker 容器仅持 `ANTHROPIC_AUTH_TOKEN=proxy-managed-placeholder`。
   - **比赛 `AGENT_TOKEN` 宿主机托管**：`cairn/src/cairn/race/bridge.py` 为每个项目签发一次性项目 Token（在 `create_project` 前原子预注册，消除竞态），真实 `AGENT_TOKEN` 永不进入 Worker 容器。
-  - **Cairn Server 管理鉴权**：`CAIRN_ADMIN_TOKEN`（仅 `/health`、`/` 与静态资源免鉴权）；`cairn serve` 绑定非回环地址时未设置 Token 会拒绝启动。Web UI 首次访问时提示输入 Token 并保存在本浏览器。
+  - **Cairn Server 管理鉴权**：`CAIRN_ADMIN_TOKEN`（仅 `/health`、`/` 与静态资源免鉴权）；`cairn serve` 绑定非回环地址时未设置 Token 会拒绝启动。Web UI 首次访问时提示输入 Token 并保存在本浏览器。Token 经明文 HTTP 传输，从其他机器查看时建议走 SSH 隧道（`ssh -L 8000:127.0.0.1:8000 <比赛机>`）。
   - **Worker 侧纵深防御**：Worker 与宿主机共享网络栈，因此 `token_proxy` 默认仅监听 `127.0.0.1`，可选 `PROXY_TELEMETRY_TOKEN` 保护 `/stats`、`/tools`、`/llm-logs`；提交桥 `/bridge/health` 未带管理 Token 时只返回绑定数量。更强的网络隔离（独立 bridge 网络 + iptables 白名单）需结合现场网络规划自行配置，默认未启用。
 - **国产模型多厂商自动故障转移 (`bench/token_proxy.py`)**
   - 遇 `401 / 402 / 403 / 429(code=1113|1310) / 5xx` 自动冷却 120s 并无缝切换备选国产官方白名单网关与模型（支持 `model_override` 重写）：

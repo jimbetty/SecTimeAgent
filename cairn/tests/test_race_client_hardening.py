@@ -130,3 +130,37 @@ def test_mcp_client_initializes_matches_sse_ids_and_raises_on_rpc_error() -> Non
         client.call_tool("does_not_exist", {})
     assert exc_info.value.code == "MCP_RPC_ERROR"
     assert "unknown tool" in exc_info.value.message
+
+
+def test_mcp_client_tolerates_rejected_initialized_notification() -> None:
+    import requests as _requests
+
+    client = StreamableMCPClient("http://mcp.invalid/mcp", "team-token")
+
+    class _Rejecting(_FakeResponse):
+        def raise_for_status(self) -> None:
+            raise _requests.HTTPError("405 Method Not Allowed")
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        method = json.get("method")
+        if method == "initialize":
+            return _FakeResponse(body={"jsonrpc": "2.0", "id": json["id"], "result": {}}, session="s")
+        if method == "notifications/initialized":
+            return _Rejecting(body=None)
+        return _FakeResponse(body={"jsonrpc": "2.0", "id": json["id"], "result": {"structuredContent": {"code": "AD-000000", "data": [1]}}})
+
+    client._http.post = fake_post
+    assert client.call_tool("question_list", {}) == [1]
+
+
+def test_download_attachment_can_be_aborted_and_leaves_no_partial_file(tmp_path: Path, file_server) -> None:
+    from cairn.race.client import ERR_DOWNLOAD_ABORTED
+
+    client = OfficialRaceClient("http://127.0.0.1:1", "team-token")
+    dest = tmp_path / "q1" / "abort.bin"
+    url = f"http://127.0.0.1:{file_server.server_address[1]}/streamed"
+    with pytest.raises(RaceApiError) as exc_info:
+        client.download_attachment(url, dest, should_abort=lambda: True)
+    assert exc_info.value.code == ERR_DOWNLOAD_ABORTED
+    assert not dest.exists()
+    assert not (tmp_path / "q1" / "abort.bin.part").exists()

@@ -74,7 +74,7 @@ class FakeRace:
         self.stops.append(question_id)
         return True
 
-    def download_attachment(self, url: str, dest_path: Path, *, max_bytes: int | None = None) -> Path:
+    def download_attachment(self, url: str, dest_path: Path, *, max_bytes: int | None = None, should_abort=None) -> Path:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         dest_path.write_text(url, encoding="utf-8")
         self.downloads.append((url, dest_path))
@@ -446,3 +446,47 @@ def test_stop_project_failures_are_logged_but_409_is_expected(tmp_path: Path, cl
 
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "stop_project failed" in r.getMessage()]
     assert warnings == ["stop_project failed project=broken status=500"]
+
+
+# --- a failure while finishing a launch never strands the question in "launching" --------
+
+
+def test_malformed_create_project_response_does_not_strand_launch(tmp_path: Path, clock: FakeClock) -> None:
+    race = FakeRace([item("q1")])
+    cairn = FakeCairn()
+    cairn.create_project = lambda **kwargs: ApiResult(status_code=201, data={"unexpected": True})
+    orch = make_orch(tmp_path, race, cairn)
+
+    orch.tick()
+
+    q = orch.questions["q1"]
+    assert q.status == "pending"
+    assert q.next_retry_at > clock.now
+    assert "q1" in race.stops, "the started scene must be released"
+    assert orch.bridge.snapshot()["active_bindings"] == []
+    assert orch._active_counts() == (0, 0), "a stranded launch would hold its slot forever"
+
+
+def test_exception_after_project_creation_stops_that_project(tmp_path: Path, clock: FakeClock) -> None:
+    race = FakeRace([item("q1")])
+    cairn = FakeCairn()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("hint store exploded")
+
+    cairn.add_hint = boom
+    orch = make_orch(tmp_path, race, cairn)
+
+    orch.tick()
+
+    q = orch.questions["q1"]
+    assert q.status == "pending"
+    assert q.project_id is None
+    assert cairn.projects["p1"]["status"] == "stopped", "the half-launched project must not be left running"
+    assert orch.bridge.get_by_project("p1") is None
+    assert "q1" in race.stops
+
+    clock.advance(orch.config.launch_retry_cooldown_sec + 1)
+    cairn.add_hint = lambda *a, **k: ApiResult(status_code=201, data={})
+    orch.tick()
+    assert q.status == "running"

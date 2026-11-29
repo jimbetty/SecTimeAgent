@@ -382,7 +382,7 @@ def test_race_client_bounds_persistent_scene_status_20_recovery() -> None:
         assert client.stops == 2
 
 
-def test_orchestrator_does_not_spam_poll_when_zero_questions_visible() -> None:
+def test_orchestrator_does_not_spam_poll_when_zero_questions_visible(tmp_path: Path) -> None:
     calls = {"list": 0}
 
     class EmptyRace:
@@ -397,6 +397,8 @@ def test_orchestrator_does_not_spam_poll_when_zero_questions_visible() -> None:
         race_base_url="http://127.0.0.1:1",
         agent_token="tok",
         poll_interval_sec=60.0,
+        # Never touch ./runtime: on a race host that is the live orchestrator state file.
+        state_file=str(tmp_path / "orch-state.json"),
     )
     orch = RaceOrchestrator(cfg, race_client=EmptyRace(), cairn_client=DummyCairn())
     orch.tick()

@@ -24,6 +24,7 @@ ERR_SCENE_CREATE_FAIL = "AD-160013"
 # Local (non-platform) codes
 ERR_SCENE_ABORTED = "SCENE_START_ABORTED"
 ERR_ATTACHMENT_TOO_LARGE = "ATTACHMENT_TOO_LARGE"
+ERR_DOWNLOAD_ABORTED = "DOWNLOAD_ABORTED"
 
 WAIT_SECONDS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*秒")
 
@@ -232,11 +233,19 @@ class OfficialRaceClient:
                 }
             raise
 
-    def download_attachment(self, url: str, dest_path: Path, *, max_bytes: int | None = None) -> Path:
+    def download_attachment(
+        self,
+        url: str,
+        dest_path: Path,
+        *,
+        max_bytes: int | None = None,
+        should_abort: Callable[[], bool] | None = None,
+    ) -> Path:
         """Download attachment using full URL with NO Authorization header (per API_接入.md §7).
 
         Writes to a temporary ``.part`` file and renames it into place, so a Worker never sees a
-        partial file; aborts (and removes the partial file) once ``max_bytes`` is exceeded.
+        partial file; aborts (and removes the partial file) once ``max_bytes`` is exceeded or
+        ``should_abort`` returns True (checked per chunk, so shutdown is not held up by a download).
         """
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.with_name(dest_path.name + ".part")
@@ -251,6 +260,8 @@ class OfficialRaceClient:
                     for chunk in resp.iter_content(chunk_size=65536):
                         if not chunk:
                             continue
+                        if should_abort is not None and should_abort():
+                            raise RaceApiError(ERR_DOWNLOAD_ABORTED, f"download of {dest_path.name} aborted")
                         written += len(chunk)
                         if max_bytes is not None and written > max_bytes:
                             raise RaceApiError(ERR_ATTACHMENT_TOO_LARGE, f"attachment exceeds {max_bytes} bytes")
@@ -416,8 +427,12 @@ class StreamableMCPClient:
                 "clientInfo": {"name": "cairn-race", "version": "1.0.0"},
             },
         )
-        # Required by the MCP lifecycle before any further requests.
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        # Required by the MCP lifecycle before further requests. Best effort: a server that rejects
+        # the notification must not break the fallback channel, which worked without it before.
+        try:
+            self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except requests.RequestException as exc:
+            LOG.warning("MCP notifications/initialized was not accepted: %s", exc)
         return result
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
