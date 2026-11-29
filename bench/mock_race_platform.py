@@ -1838,7 +1838,7 @@ class MockRacePlatformState:
                     "resources": q["resources"],
                 }
                 for q in questions_view
-                if q["states"]["schedule"]["code"] in ("running", "external_active")
+                if q["states"]["schedule"]["code"] in ("running", "launching", "external_active")
                 or q["states"]["env"]["code"] in ("starting", "running")
             ]
 

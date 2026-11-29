@@ -1,4 +1,4 @@
-"""Regression tests for race orchestrator lifecycle, restart, budget and scene-slot handling.
+"""Regression tests for race orchestrator lifecycle, restart, budget, scene-slot and launch handling.
 
 All tests use in-process fakes and a controllable monotonic clock: no network, no model calls.
 """
@@ -6,6 +6,8 @@ All tests use in-process fakes and a controllable monotonic clock: no network, n
 from __future__ import annotations
 
 import signal
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +17,7 @@ import yaml
 
 from cairn.dispatcher.protocol.client import ApiResult
 from cairn.race import orchestrator as orch_mod
-from cairn.race.client import ERR_SCENE_LIMIT, RaceApiError
+from cairn.race.client import ERR_SCENE_ABORTED, ERR_SCENE_LIMIT, RaceApiError
 from cairn.race.orchestrator import OrchestratorConfig, RaceOrchestrator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +39,9 @@ class FakeRace:
         self.items = items
         self.starts: list[str] = []
         self.stops: list[str] = []
-        self.start_errors: list[RaceApiError] = []
+        self.start_errors: dict[str, list[RaceApiError]] = {}
+        self.blockers: dict[str, threading.Event] = {}
+        self.downloads: list[tuple[str, Path]] = []
         self.on_question_list = None
 
     def question_list(self, direction: str | None = None) -> list[dict[str, Any]]:
@@ -51,10 +55,16 @@ class FakeRace:
                 return dict(item)
         return {}
 
-    def ensure_scene_running(self, question_id: str, *, wait_timeout: float, poll_interval: float) -> dict[str, Any]:
+    def ensure_scene_running(self, question_id: str, *, wait_timeout: float, poll_interval: float, should_abort=None) -> dict[str, Any]:
         self.starts.append(question_id)
-        if self.start_errors:
-            raise self.start_errors.pop(0)
+        blocker = self.blockers.get(question_id)
+        if blocker is not None:
+            while not blocker.wait(0.02):
+                if should_abort is not None and should_abort():
+                    raise RaceApiError(ERR_SCENE_ABORTED, "aborted")
+        errors = self.start_errors.get(question_id)
+        if errors:
+            raise errors.pop(0)
         return {
             "scene_status": 1,
             "scene_addresses": [{"access_ip": "10.0.0.5", "access_port": 8080, "protocol": "http"}],
@@ -63,6 +73,12 @@ class FakeRace:
     def question_stop(self, question_id: str) -> bool:
         self.stops.append(question_id)
         return True
+
+    def download_attachment(self, url: str, dest_path: Path, *, max_bytes: int | None = None) -> Path:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        dest_path.write_text(url, encoding="utf-8")
+        self.downloads.append((url, dest_path))
+        return dest_path
 
 
 class FakeCairn:
@@ -130,16 +146,17 @@ def clock(monkeypatch) -> FakeClock:
 
 
 def make_orch(tmp_path: Path, race: FakeRace, cairn: FakeCairn, **overrides) -> RaceOrchestrator:
-    cfg = OrchestratorConfig(
-        race_base_url="http://race.invalid",
-        agent_token="team-token",
-        max_scenes=2,
-        max_attachments=2,
-        poll_interval_sec=0.0,
-        attachments_dir=str(tmp_path / "attachments"),
-        state_file=str(tmp_path / "orch-state.json"),
-        **overrides,
-    )
+    params: dict[str, Any] = {
+        "race_base_url": "http://race.invalid",
+        "agent_token": "team-token",
+        "max_scenes": 2,
+        "max_attachments": 2,
+        "poll_interval_sec": 0.0,
+        "attachments_dir": str(tmp_path / "attachments"),
+        "state_file": str(tmp_path / "orch-state.json"),
+    }
+    params.update(overrides)
+    cfg = OrchestratorConfig(**params)
     return RaceOrchestrator(cfg, race_client=race, cairn_client=cairn)
 
 
@@ -295,18 +312,21 @@ def test_competition_dispatch_budget_does_not_undercut_orchestrator_budget() -> 
 
 def test_scene_cap_error_pauses_scene_launches_then_recovers(tmp_path: Path, clock: FakeClock) -> None:
     race = FakeRace([item("qA", score=300), item("qB", score=200)])
-    race.start_errors = [RaceApiError(ERR_SCENE_LIMIT, "scene limit")]
+    race.start_errors = {"qA": [RaceApiError(ERR_SCENE_LIMIT, "scene limit")]}
     orch = make_orch(tmp_path, race, FakeCairn())
 
     orch.tick()
-    assert race.starts == ["qA"], "no further scene launches while the platform reports the scene cap"
+    assert sorted(race.starts) == ["qA", "qB"]
+    assert orch.questions["qA"].status == "pending"
+    assert orch.questions["qB"].status == "running"
 
     clock.advance(30)
     orch.tick()
-    assert race.starts == ["qA"]
+    assert len(race.starts) == 2, "no new scene launches while the platform reports the scene cap"
 
     clock.advance(31)
     orch.tick()
+    assert len(race.starts) == 3
     assert orch.questions["qA"].status == "running"
     assert orch.questions["qB"].status == "running"
     assert orch.effective_max_scenes == 2
@@ -317,7 +337,7 @@ def test_scene_cap_error_pauses_scene_launches_then_recovers(tmp_path: Path, clo
 
 def test_failed_scene_start_releases_scene_and_backs_off(tmp_path: Path, clock: FakeClock) -> None:
     race = FakeRace([item("q1")])
-    race.start_errors = [RaceApiError("SCENE_START_TIMEOUT", "not ready")]
+    race.start_errors = {"q1": [RaceApiError("SCENE_START_TIMEOUT", "not ready")]}
     orch = make_orch(tmp_path, race, FakeCairn())
 
     orch.tick()
@@ -332,3 +352,79 @@ def test_failed_scene_start_releases_scene_and_backs_off(tmp_path: Path, clock: 
     orch.tick()
     assert race.starts == ["q1", "q1"]
     assert orch.questions["q1"].status == "running"
+
+
+# --- M-02: launches do not block the control loop ---------------------------------------
+
+
+def test_slow_scene_start_does_not_block_the_tick(tmp_path: Path, clock: FakeClock) -> None:
+    race = FakeRace([item("slow", score=300), item("other", score=100)])
+    race.blockers["slow"] = threading.Event()
+    orch = make_orch(tmp_path, race, FakeCairn(), max_scenes=1, launch_inline_wait_sec=0.2)
+    try:
+        t0 = time.perf_counter()
+        orch.tick()
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.5, f"tick blocked for {elapsed:.2f}s while a scene was starting"
+        assert orch.questions["slow"].status == "launching"
+        # A launching scene holds its slot: the second scene question must wait.
+        assert orch.questions["other"].status == "pending"
+        assert race.starts == ["slow"]
+
+        race.blockers["slow"].set()
+        deadline = time.perf_counter() + 5
+        while orch.questions["slow"].status == "launching" and time.perf_counter() < deadline:
+            orch.tick()
+        assert orch.questions["slow"].status == "running"
+        assert orch.questions["slow"].project_id is not None
+    finally:
+        race.blockers["slow"].set()
+
+
+def test_shutdown_aborts_in_flight_scene_start_and_releases_it(tmp_path: Path, clock: FakeClock) -> None:
+    race = FakeRace([item("slow")])
+    race.blockers["slow"] = threading.Event()
+    orch = make_orch(tmp_path, race, FakeCairn(), launch_inline_wait_sec=0.1)
+    try:
+        t0 = time.perf_counter()
+        orch.run(max_ticks=1, embed_bridge=False)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 5, f"shutdown waited {elapsed:.2f}s for an in-flight scene start"
+        q = orch.questions["slow"]
+        assert q.status == "pending"
+        assert q.project_id is None
+        assert "slow" in race.stops
+    finally:
+        race.blockers["slow"].set()
+
+
+# --- M-05: attachment names are confined to the question directory -----------------------
+
+
+def test_attachment_names_are_sanitized_and_deduplicated(tmp_path: Path, clock: FakeClock) -> None:
+    orch = make_orch(tmp_path, FakeRace([]), FakeCairn())
+    attachments = [
+        {"name": "../../evil.sh", "url": "http://f/1"},
+        {"name": "/etc/cron.d/backdoor", "url": "http://f/2"},
+        {"name": "..\\..\\win.txt", "url": "http://f/3"},
+        {"name": "dup.bin", "url": "http://f/4"},
+        {"name": "dup.bin", "url": "http://f/5"},
+        {"name": "", "url": "http://f/6"},
+        {"name": "no-url.bin"},
+    ]
+    described = orch._download_attachments("../q1", attachments)
+
+    root = (tmp_path / "attachments").resolve()
+    saved = [path.resolve() for _, path in orch.race.downloads]
+    assert all(root in path.parents for path in saved)
+    assert sorted(p.name for p in saved) == sorted(["evil.sh", "backdoor", "win.txt", "dup.bin", "4-dup.bin", "attachment-5.bin"])
+    assert {p.parent.name for p in saved} == {"_q1"}
+    assert len(described) == 6
+
+
+def test_attachment_download_skipped_when_disk_is_low(tmp_path: Path, clock: FakeClock, monkeypatch) -> None:
+    orch = make_orch(tmp_path, FakeRace([]), FakeCairn())
+    monkeypatch.setattr(orch_mod.shutil, "disk_usage", lambda _p: SimpleNamespace(total=100, used=100, free=1024))
+    described = orch._download_attachments("q1", [{"name": "big.pcap", "url": "http://f/big"}])
+    assert orch.race.downloads == []
+    assert "not downloaded" in described[0]

@@ -4,10 +4,13 @@ import argparse
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as futures_wait
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +21,7 @@ import uvicorn
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.race.bridge import RaceBridgeState, create_bridge_app
 from cairn.race.client import (
+    ERR_SCENE_ABORTED,
     ERR_SCENE_LIMIT,
     OfficialRaceClient,
     RaceApiError,
@@ -57,6 +61,10 @@ class OrchestratorConfig:
     scene_cap_cooldown_sec: float = 60.0
     # After a failed scene start / project creation the question waits this long before retrying.
     launch_retry_cooldown_sec: float = 120.0
+    # Launches (scene start-up, attachment downloads) run in a thread pool; a tick waits at most
+    # this long for them so fast launches complete in the same tick without stalling the loop.
+    launch_inline_wait_sec: float = 2.0
+    max_attachment_bytes: int = 2 * 1024 ** 3
     disk_min_free_gb: float = 4.0
     attachments_dir: str = "/tmp/cairn-attachments"
     state_file: str = "runtime/race-orchestrator-state.json"
@@ -81,7 +89,7 @@ class TrackedQuestion:
     desc: str = ""
     attachments: list[dict[str, Any]] = field(default_factory=list)
     scene_addresses: list[dict[str, Any]] = field(default_factory=list)
-    status: str = "pending"  # pending | running | solved | revisit | exhausted
+    status: str = "pending"  # pending | launching | running | solved | revisit | exhausted
     project_id: str | None = None
     started_at: float | None = None
     started_wall_at: float | None = None
@@ -100,6 +108,22 @@ class TrackedQuestion:
         # to lock Top-50 / First-Blood bonuses before long hard scenes.
         diff_rank = self.difficulty if self.difficulty in (1, 2, 3) else 2
         return (1 if self.has_scene else 0, diff_rank, -float(self.score), int(self.all_user_solved), self.question_id)
+
+
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _safe_path_component(value: Any, fallback: str) -> str:
+    cleaned = _UNSAFE_PATH_CHARS.sub("_", str(value or "")).strip(".")
+    return cleaned[:120] or fallback
+
+
+def _safe_attachment_name(raw: Any, index: int) -> str:
+    """Reduce a platform-supplied attachment name to a plain file name inside the question dir."""
+    name = Path(str(raw or "").replace("\\", "/").replace("\x00", "")).name.strip()
+    if name in ("", ".", ".."):
+        name = f"attachment-{index}.bin"
+    return name[:200]
 
 
 def _format_addresses(addresses: list[dict[str, Any]]) -> str:
@@ -148,6 +172,9 @@ class RaceOrchestrator:
         self._bridge_thread: threading.Thread | None = None
         self._reconciled = False
         self._reconcile_attempts = 0
+        self._launch_pool: ThreadPoolExecutor | None = None
+        self._launches: dict[str, Future] = {}
+        self._launch_prev_status: dict[str, str] = {}
         self._restored: dict[str, dict[str, Any]] = self._load_state()
 
     @property
@@ -287,21 +314,30 @@ class RaceOrchestrator:
         return added
 
     def _active_counts(self) -> tuple[int, int]:
-        scenes = sum(1 for q in self.questions.values() if q.status == "running" and q.has_scene)
-        attachments = sum(1 for q in self.questions.values() if q.status == "running" and not q.has_scene)
+        active = ("running", "launching")
+        scenes = sum(1 for q in self.questions.values() if q.status in active and q.has_scene)
+        attachments = sum(1 for q in self.questions.values() if q.status in active and not q.has_scene)
         return scenes, attachments
 
     def _scene_launch_paused(self) -> bool:
         return time.monotonic() < self._scene_cap_until
 
     def _dispatch_pending(self) -> int:
+        """Start launches for pending/revisit questions without blocking the control loop.
+
+        Scene start-up and attachment downloads run in a small thread pool; questions sit in the
+        "launching" state (counted against their pool) until the result is reaped. A short inline
+        wait keeps fast launches within the same tick, while slow scenes no longer stall budget
+        checks, the multi-flag gate or end_at handling for up to scene_wait_timeout_sec.
+        """
         if self._scene_cap_until and not self._scene_launch_paused():
             self._scene_cap_until = 0.0
             restored = max(1, int(self.config.max_scenes))
             if self.effective_max_scenes != restored:
                 LOG.info("scene cap cooldown over; restoring effective_max_scenes=%s", restored)
             self.effective_max_scenes = restored
-        started = 0
+        self._reap_launches()
+        submitted: list[Future] = []
         for pool_status in ("pending", "revisit"):
             candidates = [q for q in self.questions.values() if q.status == pool_status]
             candidates.sort(key=lambda q: q.priority_key())
@@ -312,61 +348,145 @@ class RaceOrchestrator:
                 if q.has_scene:
                     if self._scene_launch_paused() or active_scenes >= self.effective_max_scenes:
                         continue
-                else:
-                    if active_att >= self.config.max_attachments:
-                        continue
-                if self._launch_question(q):
-                    started += 1
-        return started
-
-    def _launch_question(self, q: TrackedQuestion) -> bool:
-        addresses: list[dict[str, Any]] = []
-        if q.has_scene:
-            try:
-                inst = self.race.ensure_scene_running(
-                    q.question_id,
-                    wait_timeout=self.config.scene_wait_timeout_sec,
-                    poll_interval=self.config.scene_poll_interval_sec,
-                )
-                addresses = list(inst.get("scene_addresses") or [])
-            except RaceApiError as exc:
-                if exc.code == ERR_SCENE_LIMIT:
-                    # Temporary: the platform frees stopped scenes asynchronously. Pause new scene
-                    # launches for a cooldown, then _dispatch_pending restores config.max_scenes.
-                    active_scenes, _ = self._active_counts()
-                    self.effective_max_scenes = max(1, active_scenes)
-                    self._scene_cap_until = time.monotonic() + self.config.scene_cap_cooldown_sec
-                    LOG.warning(
-                        "platform returned %s (scene cap reached); pausing new scene launches for %.0fs "
-                        "(effective_max_scenes=%s until cooldown ends)",
-                        ERR_SCENE_LIMIT,
-                        self.config.scene_cap_cooldown_sec,
-                        self.effective_max_scenes,
-                    )
-                    return False
-                LOG.warning("failed to start scene qid=%s code=%s msg=%s", q.question_id, exc.code, exc.message)
-                # question_start may already have succeeded: release the scene so it does not hold a
-                # platform slot, and back off instead of retrying in the same tick.
-                self._safe_stop_scene(q.question_id)
-                q.next_retry_at = time.monotonic() + self.config.launch_retry_cooldown_sec
-                q.status = "revisit"
-                return False
-            q.scene_addresses = addresses
-
-        local_attachments: list[str] = []
-        if q.attachments:
-            att_dir = Path(self.config.attachments_dir) / q.question_id
-            for att in q.attachments:
-                url = str(att.get("url") or "").strip()
-                fname = str(att.get("name") or "attachment.bin").strip()
-                if not url:
+                elif active_att >= self.config.max_attachments:
                     continue
-                try:
-                    saved = self.race.download_attachment(url, att_dir / fname)
-                    local_attachments.append(f"{fname} (url={url}, local={saved})")
-                except Exception as exc:
-                    LOG.warning("attachment download failed qid=%s url=%s err=%s", q.question_id, url, exc)
-                    local_attachments.append(f"{fname} (url={url})")
+                submitted.append(self._begin_launch(q, pool_status))
+        if submitted and self.config.launch_inline_wait_sec > 0:
+            futures_wait(submitted, timeout=self.config.launch_inline_wait_sec)
+        self._reap_launches()
+        return len(submitted)
+
+    def _begin_launch(self, q: TrackedQuestion, pool_status: str) -> Future:
+        if self._launch_pool is None:
+            self._launch_pool = ThreadPoolExecutor(
+                max_workers=max(2, int(self.config.max_scenes) + int(self.config.max_attachments)),
+                thread_name_prefix="race-launch",
+            )
+        q.status = "launching"
+        self._launch_prev_status[q.question_id] = pool_status
+        fut = self._launch_pool.submit(
+            self._prepare_launch,
+            q.question_id,
+            q.has_scene,
+            [dict(att) for att in q.attachments],
+        )
+        self._launches[q.question_id] = fut
+        return fut
+
+    def _prepare_launch(
+        self,
+        question_id: str,
+        has_scene: bool,
+        attachments: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Blocking platform I/O for one launch. Runs in the launch pool and touches no shared state."""
+        addresses: list[dict[str, Any]] = []
+        if has_scene:
+            inst = self.race.ensure_scene_running(
+                question_id,
+                wait_timeout=self.config.scene_wait_timeout_sec,
+                poll_interval=self.config.scene_poll_interval_sec,
+                should_abort=self._stop_event.is_set,
+            )
+            addresses = list(inst.get("scene_addresses") or [])
+        return addresses, self._download_attachments(question_id, attachments)
+
+    def _download_attachments(self, question_id: str, attachments: list[dict[str, Any]]) -> list[str]:
+        if not attachments:
+            return []
+        att_dir = Path(self.config.attachments_dir) / _safe_path_component(question_id, "question")
+        described: list[str] = []
+        used: set[str] = set()
+        for idx, att in enumerate(attachments):
+            url = str(att.get("url") or "").strip()
+            if not url:
+                continue
+            fname = _safe_attachment_name(att.get("name"), idx)
+            if fname in used:
+                fname = f"{idx}-{fname}"
+            used.add(fname)
+            try:
+                att_dir.mkdir(parents=True, exist_ok=True)
+                free_gb = shutil.disk_usage(att_dir).free / (1024 ** 3)
+                if free_gb < self.config.disk_min_free_gb:
+                    LOG.warning(
+                        "skipping attachment download qid=%s file=%s: only %.2f GB free (threshold %.1f GB)",
+                        question_id,
+                        fname,
+                        free_gb,
+                        self.config.disk_min_free_gb,
+                    )
+                    described.append(f"{fname} (url={url}; not downloaded: low disk space)")
+                    continue
+                saved = self.race.download_attachment(url, att_dir / fname, max_bytes=self.config.max_attachment_bytes)
+                described.append(f"{fname} (url={url}, local={saved})")
+            except Exception as exc:
+                LOG.warning("attachment download failed qid=%s url=%s err=%s", question_id, url, exc)
+                described.append(f"{fname} (url={url})")
+        return described
+
+    def _reap_launches(self) -> None:
+        for qid, fut in list(self._launches.items()):
+            if not fut.done():
+                continue
+            self._launches.pop(qid, None)
+            prev_status = self._launch_prev_status.pop(qid, "pending")
+            q = self.questions.get(qid)
+            if q is None:
+                continue
+            if q.status != "launching":
+                # Finalized (e.g. solved) while the launch was in flight: release what it started.
+                if q.has_scene and q.status != "running":
+                    self._safe_stop_scene(qid)
+                continue
+            try:
+                addresses, local_attachments = fut.result()
+            except RaceApiError as exc:
+                self._handle_launch_error(q, exc, prev_status)
+                continue
+            except Exception as exc:
+                self._handle_launch_error(q, RaceApiError("LAUNCH_ERROR", str(exc)), prev_status)
+                continue
+            self._complete_launch(q, addresses, local_attachments, prev_status)
+
+    def _handle_launch_error(self, q: TrackedQuestion, exc: RaceApiError, prev_status: str) -> None:
+        if exc.code == ERR_SCENE_LIMIT:
+            # Temporary: the platform frees stopped scenes asynchronously. Pause new scene
+            # launches for a cooldown, then _dispatch_pending restores config.max_scenes.
+            q.status = prev_status
+            active_scenes, _ = self._active_counts()
+            self.effective_max_scenes = max(1, active_scenes)
+            self._scene_cap_until = time.monotonic() + self.config.scene_cap_cooldown_sec
+            LOG.warning(
+                "platform returned %s (scene cap reached); pausing new scene launches for %.0fs "
+                "(effective_max_scenes=%s until cooldown ends)",
+                ERR_SCENE_LIMIT,
+                self.config.scene_cap_cooldown_sec,
+                self.effective_max_scenes,
+            )
+            return
+        if exc.code == ERR_SCENE_ABORTED:
+            q.status = prev_status
+            if q.has_scene:
+                self._safe_stop_scene(q.question_id)
+            return
+        LOG.warning("failed to launch qid=%s code=%s msg=%s", q.question_id, exc.code, exc.message)
+        # question_start may already have succeeded: release the scene so it does not hold a
+        # platform slot, and back off instead of retrying immediately.
+        if q.has_scene:
+            self._safe_stop_scene(q.question_id)
+        q.next_retry_at = time.monotonic() + self.config.launch_retry_cooldown_sec
+        q.status = "revisit"
+
+    def _complete_launch(
+        self,
+        q: TrackedQuestion,
+        addresses: list[dict[str, Any]],
+        local_attachments: list[str],
+        prev_status: str,
+    ) -> bool:
+        if q.has_scene:
+            q.scene_addresses = addresses
 
         # Pre-mint and activate ephemeral submit token BEFORE create_project so even an immediate
         # bootstrap worker sees CAIRN_BRIDGE_URL & CAIRN_PROJECT_TOKEN atomically (zero race).
@@ -409,6 +529,7 @@ class RaceOrchestrator:
             if q.has_scene:
                 self._safe_stop_scene(q.question_id)
             q.next_retry_at = time.monotonic() + self.config.launch_retry_cooldown_sec
+            q.status = prev_status
             return False
 
         pid = resp.data["project"]["id"]
@@ -620,6 +741,19 @@ class RaceOrchestrator:
         Without this, end_at / SIGTERM only left the loop while Workers kept burning model quota
         and scenes stayed up until the dispatcher's own project_max_duration fired.
         """
+        # Abort in-flight scene start-ups (ensure_scene_running polls should_abort) and release them.
+        self._stop_event.set()
+        if self._launches:
+            futures_wait(list(self._launches.values()), timeout=self.config.scene_poll_interval_sec * 2 + 10.0)
+        for qid in list(self._launches):
+            self._launches.pop(qid, None)
+            prev_status = self._launch_prev_status.pop(qid, "pending")
+            q = self.questions.get(qid)
+            if q is None or q.status != "launching":
+                continue
+            q.status = prev_status
+            if q.has_scene:
+                self._step(True, f"stop scene {qid}", lambda qid=qid: self._safe_stop_scene(qid))
         running = [q for q in self.questions.values() if q.status == "running"]
         if not running:
             return
@@ -869,6 +1003,9 @@ class RaceOrchestrator:
             try:
                 self._shutdown_all(exit_reason)
             finally:
+                if self._launch_pool is not None:
+                    self._launch_pool.shutdown(wait=False, cancel_futures=True)
+                    self._launch_pool = None
                 if embed_bridge:
                     self.stop_embedded_bridge()
                 self._restore_signal_handlers(previous_handlers)
