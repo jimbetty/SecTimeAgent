@@ -184,7 +184,7 @@ class RaceOrchestrator:
     def start_embedded_bridge(self) -> None:
         if self._bridge_thread is not None and self._bridge_thread.is_alive():
             return
-        app = create_bridge_app(self.bridge)
+        app = create_bridge_app(self.bridge, admin_token=self.config.cairn_admin_token)
         uv_cfg = uvicorn.Config(
             app,
             host=self.config.bridge_host,

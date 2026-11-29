@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import logging
 import secrets
 import threading
@@ -127,6 +128,8 @@ class RaceBridgeState:
         try:
             submit_res = self.race_client.submit_flag(binding.question_id, cleaned)
         except RaceApiError as exc:
+            with self._lock:
+                binding.attempts += 1
             LOG.warning(
                 "bridge submit error project=%s question=%s code=%s message=%s",
                 binding.project_id,
@@ -229,12 +232,20 @@ class RaceBridgeState:
             }
 
 
-def create_bridge_app(state: RaceBridgeState) -> FastAPI:
+def create_bridge_app(state: RaceBridgeState, *, admin_token: str | None = None) -> FastAPI:
     app = FastAPI(title="Cairn Race Submit Bridge")
+    expected_admin = (admin_token or "").strip()
 
     @app.get("/bridge/health")
-    def health():
-        return state.snapshot()
+    def health(authorization: str | None = Header(default=None)):
+        # Workers share the host network: only the operator (CAIRN_ADMIN_TOKEN) sees per-project
+        # bindings; everyone else gets liveness and a count.
+        supplied = ""
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if expected_admin and supplied and hmac.compare_digest(supplied, expected_admin):
+            return state.snapshot()
+        return {"ok": True, "active_bindings": len(state.snapshot()["active_bindings"])}
 
     @app.post("/bridge/submit")
     def submit(
